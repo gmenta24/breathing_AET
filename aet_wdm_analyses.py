@@ -38,7 +38,6 @@ from scipy.interpolate import CubicSpline
 import aet_wdm as aw
 
 warnings.filterwarnings("ignore", message=".*preferred interpolation.*")
-from lisaorbits import OEMOrbits  # noqa: E402
 
 HERE = os.path.abspath(os.getcwd())
 DATA = os.path.join(HERE, "data")
@@ -95,9 +94,9 @@ PRIOR_LO, PRIOR_HI = np.array([0.1, 0.1]), np.array([100.0, 100.0])
 # built from the pytdi delay polynomials themselves.
 
 # %%
-orb = OEMOrbits.from_included("esa-trailing")
-T_START = orb.t_init + 10 * 86400.0
-ltt_esa = lambda t: orb.compute_ltt(T_START + np.asarray(t))
+# ESA trailing orbits (lisaorbits 3.0.3) from data/esa_trailing_orbits_2yr.h5, starting 10 days
+# after the first sample; identical to OEMOrbits.from_included("esa-trailing") (2e-13 s).
+ltt_esa = aw.ltt_from_h5()
 
 fchk = np.geomspace(1e-4, 0.03, 300)
 for name, d in [("equal arms", np.full(6, L_EQ)), ("ESA, t = 0", ltt_esa(np.array([0.0]))[0]),
@@ -114,7 +113,8 @@ for name, d in [("equal arms", np.full(6, L_EQ)), ("ESA, t = 0", ltt_esa(np.arra
 
 # %% [markdown]
 # **Orbits.**  Arm deviations $\epsilon_k(t) = \bar L_k(t)/\bar L - 1$ of the ESA
-# trailing orbits over our year, and the two "quadrupole" combinations of
+# trailing orbits over our year (the six link deformations, the quadrupole and its orientation
+# $\psi$ used in the paper are in `breathing_basis.ipynb`), and the two "quadrupole" combinations of
 # `main.tex` (Sec. "general case") that break the $S_3$ symmetry:
 # $\epsilon_{(1)}=(\epsilon_1-\epsilon_2)/\sqrt2$, $\epsilon_{(2)}=(\epsilon_1+\epsilon_2-2\epsilon_3)/\sqrt6$.
 
@@ -135,7 +135,7 @@ ax[0].set_xlabel("time [days]"); ax[0].set_ylabel(r"arm deviation [%]"); ax[0].l
 ax[1].plot(tday / 86400, 1e2 * eq1, color=COL["wdm"], label=r"$\epsilon_{(1)}$")
 ax[1].plot(tday / 86400, 1e2 * eq2, color=COL["fd"], ls="--", label=r"$\epsilon_{(2)}$")
 ax[1].set_xlabel("time [days]"); ax[1].set_ylabel("symmetry-breaking part [%]"); ax[1].legend()
-fig.tight_layout(); fig.savefig(os.path.join(FIG, "orbits_eps.pdf"))
+fig.tight_layout(); fig.savefig(os.path.join(RES, "orbits_eps.pdf"))   # paper figure: breathing_basis.ipynb
 plt.show()
 
 # %% [markdown]

@@ -15,6 +15,11 @@ Companion code of ``paper/main.tex``.  Everything needed by the notebook
 * coarse-grained likelihoods: complex Wishart on frequency bins (FD) and real
   Wishart on time-frequency cells (WDM), with the model surfaces precomputed
   because the covariance is linear in ``A^2`` and ``P^2``;
+* the diagonal form of the likelihood: the identity ``C = (4 Sa + Sn) K - 32 Sa Upsilon^2``, the exact
+  basis that diagonalises it for every ``(A, P)`` and its first-order expansion in the arm
+  deformations ("breathing AET": A--E rotated by the quadrupole orientation ``psi``);
+* the ESA orbits read from ``data/esa_trailing_orbits_2yr.h5`` and the link deformations
+  ``eps_ij = d_ij / L - 1``;
 * a jexplore driver and small posterior helpers.
 
 Conventions
@@ -879,6 +884,156 @@ def make_loglik_eig(yd, dof, alpha, beta, complex_data, const=0.0):
         num = yd[..., 0] * l1 * l2 + yd[..., 1] * l0 * l2 + yd[..., 2] * p01
         return -jnp.sum(wgt * (jnp.log(prod) + num / prod)) + const
     return jax.jit(loglik)
+
+
+# ---------------------------------------------------------------------------
+# Breathing AET: arm deformations along the orbits and the first-order basis
+# ---------------------------------------------------------------------------
+#
+# The geometric matrix of the diagonal form (W = Upsilon^-1 K Upsilon^-1 / 8, Upsilon^2 = Delta) is a sum
+# of one 2x2 block per arm,
+#
+#     W = sum_k sin^-2(theta_k) [[1, -cos theta_k], [-cos theta_k, 1]]   on the two channels of arm k
+#
+# (arm 1: Y, Z; arm 2: Z, X; arm 3: X, Y), the same in TDI 1 and TDI 2 (the TDI-2 factors are
+# absorbed by Delta) and exact for frozen arms up to second-order delay phases in Re C.
+# Expanding it to first order in the arm deformations eps_k = Lbar_k / L - 1 (L = mean arm, so
+# that sum_k eps_k = 0) gives a basis that depends only on the arms:
+#
+#     D+ = cos psi A~ + sin psi E~ - h eps_Q sin(3 psi) T~
+#     D- = -sin psi A~ + cos psi E~ - h eps_Q cos(3 psi) T~          (A~, E~, T~) = R_AET Upsilon^-1 (X, Y, Z)
+#     T' = T~ + h (eps_A A~ + eps_E E~)
+#
+# i.e. A, E, T of the normalised variables X / Upsilon_X, ..., rotated by psi in the A--E plane and,
+# at first order, by h eps_Q towards T.  Here (eps_A, eps_E, 0) = R_AET (eps_1, eps_2, eps_3) are the
+# arm deformations projected like A and E (channel X <-> arm 1), eps_Q = |(eps_A, eps_E)|, the
+# orientation psi = atan2(eps_A, eps_E) / 2 is measured from A, theta = w L, h = (1-c)^2 theta /
+# (3 sqrt3 c s).  For eps -> 0 the Upsilon_I become equal and h eps -> 0: XYZ -> AET up to a rotation
+# in the degenerate A--E plane (psi = 0 gives exactly AET).  Upsilon is kept exact: expanding it too
+# makes the null channel fail below ~1 mHz.
+
+#: Two years of ESA trailing orbits written by lisaorbits 3.0.3 (OEMOrbits, TCB light travel
+#: times every 1e4 s); identical to ``OEMOrbits.from_included("esa-trailing")``.
+ORBITS_H5 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "esa_trailing_orbits_2yr.h5")
+DAYS_AFTER_INIT = 10.0   # the analysed year starts 10 days after the orbit file starts
+
+
+
+def load_orbits_h5(path=ORBITS_H5):
+    """Times ``t`` (TCB, s) and light travel times ``ltt`` ``(len(t), 6)`` (LINKS order, s) of a
+    lisaorbits orbit file."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        a = f.attrs
+        t = float(a["t0"]) + float(a["dt"]) * np.arange(int(a["size"]))
+        ltt = np.asarray(f["tcb/ltt"][:])
+    return t, ltt
+
+
+def ltt_from_h5(path=ORBITS_H5, t_start=None):
+    """Callable ``t -> (len(t), 6)`` light travel times, ``t`` counted from ``t_start`` (default:
+    ``DAYS_AFTER_INIT`` days after the first sample, the start of the simulated year), by cubic
+    spline of the 1e4-s samples of the file."""
+    from scipy.interpolate import CubicSpline
+    t, ltt = load_orbits_h5(path)
+    sp = CubicSpline(t, ltt, axis=0)
+    t0 = t[0] + DAYS_AFTER_INIT * 86400.0 if t_start is None else t_start
+    return lambda tt: sp(t0 + np.asarray(tt, dtype=float))
+
+
+def arm_deformations(d, xp=np):
+    """Deformation of the triangle for delays ``d`` ``(..., 6)``.
+
+    Returns a dict with the reference length ``L`` (mean of the three arms), the link
+    deformations ``eps_link = d / L - 1`` ``(..., 6)`` (LINKS order), the arm deformations ``eps``
+    ``(..., 3)`` (``Lbar_k / L - 1``, summing to zero), the quadrupole components ``q1 = (eps_1 -
+    eps_2)/sqrt2``, ``q2 = (eps_1 + eps_2 - 2 eps_3)/sqrt6`` (main.tex Eq. quadrupole), the same
+    deformation projected like A and E, ``eps_A = (eps_3 - eps_1)/sqrt2``, ``eps_E = (eps_1 - 2 eps_2 +
+    eps_3)/sqrt6``, its modulus ``eq`` and the orientation of the A--E pair of the breathing basis,
+    ``psi = atan2(eps_A, eps_E) / 2`` (rad, measured from A; equal to ``atan2(q1, q2)/2 + 120 deg``)."""
+    d = xp.asarray(d)
+    lbar, _ = arm_quantities(d, xp)
+    L = xp.mean(lbar, axis=-1)
+    eps = lbar / L[..., None] - 1
+    q1 = (eps[..., 0] - eps[..., 1]) / np.sqrt(2)
+    q2 = (eps[..., 0] + eps[..., 1] - 2 * eps[..., 2]) / np.sqrt(6)
+    ea = (eps[..., 2] - eps[..., 0]) / np.sqrt(2)
+    ee = (eps[..., 0] - 2 * eps[..., 1] + eps[..., 2]) / np.sqrt(6)
+    return dict(L=L, eps_link=d / L[..., None] - 1, eps=eps, q1=q1, q2=q2, eps_A=ea, eps_E=ee,
+                eq=xp.sqrt(ea**2 + ee**2), psi=0.5 * xp.arctan2(ea, ee))
+
+
+def chebyshev_model(t, y, deg):
+    """Least-squares Chebyshev series of degree ``deg`` of ``y`` ``(len(t), ...)`` on the span of
+    ``t``; returns ``(coef, evaluate)`` with ``evaluate(t_new)`` valid inside the span."""
+    from numpy.polynomial import chebyshev as cheb
+    lo, hi = float(np.min(t)), float(np.max(t))
+    x = lambda tt: 2 * (np.asarray(tt) - lo) / (hi - lo) - 1
+    shp = np.shape(y)
+    coef = cheb.chebfit(x(t), np.reshape(y, (shp[0], -1)), deg)
+    return coef, lambda tt: np.moveaxis(cheb.chebval(x(tt), coef), -1, 0).reshape((np.size(tt),) + shp[1:])
+
+
+def breathing_basis(f, d, order=1, d_norm=None, xp=np):
+    """First-order diagonalising basis for three arbitrary frozen arms ("breathing AET").
+
+    Returns ``v`` ``(..., 3, 3)``, columns ``(T, D-, D+)`` in the XYZ basis, with ``v = Delta^-1/2 u``
+    (``Delta = Upsilon^2`` exact, :func:`tdi2_delta`) and ``u`` the eigenvectors of the geometric
+    matrix ``W`` expanded to first order in the arm deformations (``order=1``) or only rotated in
+    the A--E plane by ``psi`` (``order=0``).  ``v^T Re C v`` is diagonal for every ``A, P`` up to
+    ``O(eps^2)``.  ``f`` ``(...)`` and a single set of delays ``d`` ``(6,)``.
+
+    ``d_norm``: delays for the normalisations ``Delta`` (default ``d``).  The eigenvectors ``u``
+    (the shape of the triangle: ``psi`` and the T admixture) can be frozen over days, but the
+    normalisations must follow the pixel time: the null channel amplifies their relative errors
+    by ~``(S_DD / S_TT)^1/2``, so freezing them over 4 h already leaves T--D correlations of 7% at
+    0.1 mHz.  Pass the chunk delays as ``d`` and the pixel delays as ``d_norm``.
+    """
+    u = breathing_eigvec(f, d, order, xp)
+    return u / xp.sqrt(tdi2_delta(f, d if d_norm is None else d_norm, xp))[..., :, None]
+
+
+def breathing_eigvec(f, d, order=1, xp=np):
+    """Eigenvectors ``u`` ``(..., 3, 3)`` (columns T, D-, D+) of the geometric matrix ``W`` to first
+    order in the arm deformations (``order=0``: rotation by ``psi`` only); see :func:`breathing_basis`."""
+    f = xp.asarray(f)
+    dfm = arm_deformations(xp.asarray(d), xp)
+    eps, psi = dfm["eps"], dfm["psi"]
+    e1, e2, et = (xp.asarray(R_AET[i]) for i in range(3))          # A, E, T directions in XYZ
+    dp = xp.cos(psi) * e1 + xp.sin(psi) * e2
+    dm = -xp.sin(psi) * e1 + xp.cos(psi) * e2
+    th = 2 * xp.pi * f * dfm["L"]
+    s, c = xp.sin(th), xp.cos(th)
+    beta = order * (1 - c) ** 2 * th / (3 * np.sqrt(3) * c * s)
+    ut = et + beta[..., None] * eps
+    um = dm - (beta * xp.dot(eps, dm))[..., None] * et
+    up = dp - (beta * xp.dot(eps, dp))[..., None] * et
+    return xp.stack([ut, um, up], axis=-1)
+
+
+def breathing_eigenvalues(f, d, xp=np):
+    """First-order eigenvalues ``x_j`` of ``B`` (columns T, D-, D+) and ``kappa_j = 4 (1 - 1/x_j)``:
+    ``x_T = 2(1-c)/s^2``, ``x_pm = (2+c)/s^2 pm 2(1+c+c^2) theta eq / (sqrt6 s^3)``, ``theta = w L``."""
+    dfm = arm_deformations(xp.asarray(d), xp)
+    th = 2 * xp.pi * xp.asarray(f) * dfm["L"]
+    s, c = xp.sin(th), xp.cos(th)
+    split = 2 * (1 + c + c**2) * th * dfm["eq"] / (np.sqrt(6) * s**3)
+    x = xp.stack([2 * (1 - c) / s**2, (2 + c) / s**2 - split, (2 + c) / s**2 + split], axis=-1)
+    return x, 4 * (1 - 1 / x)
+
+
+def chunk_centres(t, tau):
+    """Centre of the chunk of length ``tau`` containing each time ``t`` (chunks centred on
+    multiples of ``tau``, so that ``tau = Delta T`` gives one chunk per WDM time bin)."""
+    return np.round(np.asarray(t) / tau) * tau
+
+
+def residual_corr(v, c):
+    """``|rho_jk|`` (pairs 01, 02, 12) of ``v^T c v`` for batches of bases ``v`` and covariances ``c``."""
+    m = np.einsum("...ij,...ik,...jl->...kl", c, v, v)
+    dg = np.sqrt(np.abs(np.einsum("...ii->...i", m)))
+    r = np.abs(m) / (dg[..., :, None] * dg[..., None, :])
+    return r[..., [0, 0, 1], [1, 2, 2]]
 
 
 def time_loglik(loglik, theta, nwalker=32, nrep=50):
